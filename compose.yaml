@@ -1,6 +1,26 @@
 name: homelab
 
+volumes:
+  horizon_postgres:
+
+x-horizon-runtime: &horizon-runtime
+  image: homelab-horizon-api:local
+  restart: unless-stopped
+  networks: [horizon]
+  env_file:
+    - path: ./data/horizon/db.env
+      required: false
+  environment:
+    POSTGRES_HOST: horizon-db
+  depends_on:
+    horizon-db:
+      condition: service_healthy
+  security_opt: ["no-new-privileges:true"]
+  cap_drop: [ALL]
+
 networks:
+  horizon:
+    driver: bridge
   homelab:
     driver: bridge
 
@@ -187,3 +207,95 @@ services:
       interval: 30s
       timeout: 10s
       retries: 10
+
+  horizon-db:
+    image: postgres:17-alpine
+    profiles: [horizon]
+    restart: unless-stopped
+    networks: [horizon]
+    env_file:
+      - path: ./data/horizon/db.env
+        required: false
+    volumes:
+      - horizon_postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 5s
+      timeout: 4s
+      retries: 20
+
+  horizon-api:
+    <<: *horizon-runtime
+    profiles: [horizon]
+    build:
+      context: ./data/horizon/src/backend
+      target: runtime
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health',timeout=4)"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  horizon-web:
+    profiles: [horizon]
+    build:
+      context: ./data/horizon/src/frontend
+      dockerfile_inline: |
+        FROM node:24-alpine AS build
+        WORKDIR /srv
+        COPY package*.json ./
+        RUN npm ci
+        COPY . .
+        RUN npm run build
+        FROM nginx:stable
+        COPY --from=build /srv/dist/ /usr/share/nginx/html/
+    restart: unless-stopped
+    depends_on:
+      horizon-api:
+        condition: service_healthy
+    networks: [horizon]
+    ports:
+      - "127.0.0.1:8083:80"
+    volumes:
+      - ./services/horizon/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./data/horizon/htpasswd:/etc/nginx/horizon.htpasswd:ro
+    healthcheck:
+      test: ["CMD-SHELL", "nginx -t && kill -0 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  horizon-sync:
+    <<: *horizon-runtime
+    profiles: [horizon-sheets]
+    user: "${HORIZON_UID:-1000}:${HORIZON_GID:-1000}"
+    command: python -m app.sheets_worker
+    read_only: true
+    volumes:
+      - type: bind
+        source: ${HOME}/.config/horizon/google/service-account.json
+        target: /run/key.json
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${HOME}/.config/horizon/google/sheets.json
+        target: /run/sheets.json
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${HOME}/.local/share/horizon/imports/titulaires.txt
+        target: /run/titulaires.txt
+        read_only: true
+        bind: {create_host_path: false}
+
+  horizon-quotes:
+    <<: *horizon-runtime
+    profiles: [horizon-quotes]
+    command: python -m app.quotes
+    read_only: true
+
+  horizon-dvf:
+    <<: *horizon-runtime
+    profiles: [horizon-dvf]
+    command: python -m app.dvf
+    read_only: true
