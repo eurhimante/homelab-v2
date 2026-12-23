@@ -61,7 +61,7 @@ rollback(){
   echo "Ancienne pile redémarrée. Les données des deux volumes restent distinctes."
 }
 case "${1:-status}" in
-  install)
+  install|resume)
     [[ ! -e "$dir/migrated" ]] || fail "Installation déjà effectuée. Utilise status ou start."
     [[ -d "$app" && -f "$app/.env" ]] || fail "Dépôt Horizon ou .env absent dans $app."
     git -C "$app" cat-file -e "$ref^{commit}" || fail "Récupère la branche feat/fin-09a-foyer dans $app."
@@ -80,13 +80,31 @@ case "${1:-status}" in
     fi
     [[ -s "$dir/htpasswd" ]] || password
     mkdir -p "$dir/src"
-    git -C "$app" archive "$ref" backend frontend | tar -xf - -C "$dir/src"
+    # Only tracked application sources need to be readable by the runtime UID.
+    git -C "$app" archive "$ref" backend frontend | (umask 022; tar -xf - -C "$dir/src")
+    chmod -R a+rX "$dir/src/backend" "$dir/src/frontend"
     lab build horizon-api horizon-web
+    lab run --rm --no-deps horizon-api python -m alembic heads
+    lab run --rm --no-deps horizon-api python -c 'import app.main'
     lab run --rm --no-deps horizon-web nginx -t
     lab up -d --wait horizon-db
     db=(exec -T horizon-db)
     tables=$(lab "${db[@]}" psql -U horizon -d horizon -Atc "SELECT count(*) FROM pg_tables WHERE schemaname='public'")
-    [[ $tables == 0 ]] || fail "Base cible non vide, aucune donnée remplacée."
+    target=horizon
+    if [[ $tables != 0 ]]; then
+      [[ $1 == resume ]] || fail "Base cible non vide, aucune donnée remplacée."
+      running=$(lab ps --services --status running)
+      if grep -E '^horizon-(web|api|sync|quotes|dvf)$' <<< "$running"; then
+        fail "Des services Horizon sont actifs. Reprise annulée."
+      fi
+      current=$(lab "${db[@]}" psql -U horizon -d horizon -Atc 'SELECT version_num FROM alembic_version')
+      [[ $current == 0014_household ]] || fail "Révision cible inattendue."
+      lab run --rm --no-deps horizon-api python -m alembic current
+      stamp=$(date +%Y%m%d%H%M%S)
+      target=horizon_stage_$stamp
+      previous=horizon_previous_$stamp
+      lab "${db[@]}" createdb -U horizon "$target"
+    fi
     dump="$root/backups/horizon/fin09a-$(date +%Y%m%d-%H%M%S).dump"
     writers=()
     for s in "${original[@]}"; do
@@ -95,7 +113,14 @@ case "${1:-status}" in
     trap 'echo "Échec de la bascule. Retour au développement." >&2; rollback || echo "Vérifie les conteneurs Horizon." >&2' EXIT
     dev stop "${writers[@]}"
     dev exec -T db sh -ec 'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Fc --no-owner --no-acl' > "$dump"
-    lab "${db[@]}" pg_restore --single-transaction --exit-on-error --no-owner --no-acl -U horizon -d horizon < "$dump"
+    lab "${db[@]}" pg_restore --single-transaction --exit-on-error --no-owner --no-acl -U horizon -d "$target" < "$dump"
+    if [[ $target != horizon ]]; then
+      version=$(lab "${db[@]}" psql -U horizon -d "$target" -Atc 'SELECT version_num FROM alembic_version')
+      [[ $version == 0014_household ]] || fail "Copie inattendue."
+      lab "${db[@]}" psql -X -v ON_ERROR_STOP=1 -U horizon -d postgres -c \
+        "BEGIN; ALTER DATABASE horizon RENAME TO $previous; ALTER DATABASE $target RENAME TO horizon; COMMIT;"
+      echo "Copie précédente conservée sous $previous."
+    fi
     lab run --rm --no-deps horizon-api python -m alembic upgrade head
     dev stop db
     start
@@ -115,5 +140,5 @@ case "${1:-status}" in
     [[ -s "$dir/dev-services" ]] || fail "Aucun état de départ."
     read_state
     rollback ;;
-  *) fail "Utilisation : bash scripts/horizon.sh install|status|start|password|rollback" ;;
+  *) fail "Utilisation : bash scripts/horizon.sh install|resume|status|start|password|rollback" ;;
 esac
